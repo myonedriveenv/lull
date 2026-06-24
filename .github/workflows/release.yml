@@ -1,0 +1,130 @@
+# Direct download link format:
+# - If compression enabled:  https://github.com/your_username/your_repository/releases/download/tag_name/binary_name.tar.gz
+# - If compression disabled: https://github.com/your_username/your_repository/releases/download/tag_name/binary_name
+# Binary name is automatically detected from Cargo.toml.
+
+# Workflow for automatic build and publishing of the binary to GitHub Release
+name: Release
+
+on:
+  # Automatic trigger on push of a tag starting with 'v' (e.g., v1.0.0)
+  push:
+    tags:
+      - 'v*'
+  # Manual trigger via GitHub UI (Actions → Release → Run workflow)
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag name for release (e.g. v1.0.0)'
+        required: true
+        default: 'v0.1.0'
+      compress:
+        description: 'Compress binary and checksum into .tar.gz archive'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+# Permissions to create a release and upload assets
+permissions:
+  contents: write
+
+env:
+  # Default compression setting (used when manual input is not provided)
+  COMPRESS_ARTIFACT: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest   # Build on Linux (can be changed to self-hosted)
+
+    steps:
+      # 1. Check out the repository code
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      # 2. Install Rust (stable channel)
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # 3. Detect binary name from Cargo.toml
+      #    - First, try to get binary name from [[bin]] sections.
+      #    - If none found, fall back to package name.
+      - name: Get binary name from Cargo.toml
+        id: get_bin_name
+        run: |
+          BIN_NAME=$(cargo metadata --no-deps --format-version=1 | jq -r '.packages[].targets[] | select(.kind[] == "bin") | .name' | head -n1)
+          if [ -z "$BIN_NAME" ]; then
+            BIN_NAME=$(cargo metadata --no-deps --format-version=1 | jq -r '.packages[].name')
+          fi
+          echo "binary_name=$BIN_NAME" >> $GITHUB_OUTPUT
+          echo "Detected binary name: $BIN_NAME"
+
+      # 4. Override COMPRESS_ARTIFACT if the workflow was triggered manually
+      #    and the 'compress' input was explicitly provided.
+      - name: Override compression setting from manual input
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ] && [ "${{ github.event.inputs.compress }}" != "" ]; then
+            echo "COMPRESS_ARTIFACT=${{ github.event.inputs.compress }}" >> $GITHUB_ENV
+            echo "Compression overridden to: ${{ github.event.inputs.compress }}"
+          else
+            echo "Using default compression: ${{ env.COMPRESS_ARTIFACT }}"
+          fi
+
+      # 5. (Commented) Cache Cargo registry and build artifacts for faster builds
+      #    Uncomment when Cargo.lock is present in the repo.
+      # - name: Cache cargo registry and build artifacts
+      #   uses: actions/cache@v4
+      #   with:
+      #     path: |
+      #       ~/.cargo/registry
+      #       ~/.cargo/git
+      #       target
+      #     key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      #     restore-keys: |
+      #       ${{ runner.os }}-cargo-
+
+      # 6. Build the release binary
+      - name: Build release binary
+        run: cargo build --release
+
+      # 7. Generate SHA-256 checksum file
+      - name: Generate SHA-256 checksum
+        run: |
+          cd target/release
+          BIN="${{ steps.get_bin_name.outputs.binary_name }}"
+          sha256sum "$BIN" > "$BIN.sha256"
+
+      # 8. Create compressed archive (only if compression is enabled)
+      - name: Create compressed archive (if enabled)
+        if: env.COMPRESS_ARTIFACT == 'true'
+        run: |
+          cd target/release
+          BIN="${{ steps.get_bin_name.outputs.binary_name }}"
+          tar -czf "$BIN.tar.gz" "$BIN" "$BIN.sha256"
+          echo "Archive created: $BIN.tar.gz"
+
+      # 9a. Upload compressed archive (when compression is enabled)
+      - name: Upload to Release (compressed)
+        if: |
+          (env.COMPRESS_ARTIFACT == 'true') &&
+          ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+           (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != ''))
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: target/release/${{ steps.get_bin_name.outputs.binary_name }}.tar.gz
+
+      # 9b. Upload binary and checksum (when compression is disabled)
+      - name: Upload to Release (uncompressed)
+        if: |
+          (env.COMPRESS_ARTIFACT == 'false') &&
+          ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+           (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != ''))
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            target/release/${{ steps.get_bin_name.outputs.binary_name }}
+            target/release/${{ steps.get_bin_name.outputs.binary_name }}.sha256
